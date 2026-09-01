@@ -3,160 +3,178 @@ clear variables;
 close all;
 
 %% ========================================================================
-%  1. THE PHYSICAL PLANT & ACOUSTIC PATHS
+%  1. THE PHYSICAL PLANT & ACOUSTIC PATHS (EXTENDED FIR)
 % =========================================================================
-% These row vectors represent the physical impulse responses (FIR models)
-h1 = [zeros(1, 7), 0.4, 0.2, 0.1, -0.01]; % Primary Path (Pedestrian approaching)
-h2 = [zeros(1, 7), 0.4, 0.2, -0.3, 0.1];  % Primary Path (Pedestrian leaving)
-s  = [zeros(1, 3), 0.5, -0.1, 0.2];       % Secondary Path (Speaker to Ear) 
-g  = [zeros(1, 2), 0.15, 0.05];           % Feedback Path (Speaker to Ext Mic) 
+% Primary Path P(z): Extended to 80 taps. 
+% Features a longer delay (sound traveling through air + headphone shell) and a reverberant tail.
+delay_p1 = 10;
+L_p = 71;
+p1 = zeros(1, L_p);
+p1(delay_p1:end) = 0.5 * exp(-0.1 * (0:(L_p-delay_p1))) .* sin(0.3 * pi * (0:(L_p-delay_p1)));
+p1 = filter([0.2 0.5 0.2], 1, p1); % Smooth high frequencies to avoid nulls
 
-% DSP Factory Estimates 
-s_est = s; 
-g_est = g;
+delay_p2 = 18; % Source moved to a different angle/distance
+p2 = zeros(1, L_p);
+p2(delay_p2:end) = 0.4 * exp(-0.08 * (0:(L_p-delay_p2))) .* sin(0.25 * pi * (0:(L_p-delay_p2)));
+p2 = filter([0.2 0.5 0.2], 1, p2);
 
-% Visualize the Acoustic Paths
-figure('Name', 'Acoustic Paths');
-subplot(2,2,1); freqz(h1, 1); title('h1(z) - Primary Path (Approach)');
-subplot(2,2,2); freqz(h2, 1); title('h2(z) - Primary Path (Depart)');
-subplot(2,2,3); freqz(s, 1);  title('s(z) - Secondary Path');
-subplot(2,2,4); freqz(g, 1);  title('g(z) - Feedback Path');
+% Secondary Path S(z): Extended to L_s taps.
+% Features a shorter delay (speaker is very close to the mic) and a strong initial peak.
+delay_s = 3;
+L_s = 35;
+s1 = zeros(1, L_s);
+s1(delay_s:end) = 0.8 * exp(-0.15 * (0:(L_s-delay_s))); % Strong direct path
+s1(delay_s+10:end) = s1(delay_s+10:end) - 0.2 * exp(-0.2 * (0:(L_s-delay_s-10))); % Cup reflection
+s1 = filter([0.5 0.5], 1, s1); % Smooth to prevent deep frequency nulls
+
+% S2 simulates the headset shifting, compressing the ear pad, altering the reflections
+s2 = s1; 
+
+% Factory Estimate
+s_est = s1;
 
 %% ========================================================================
 %  2. SIMULATION SETUP & AUDIO GENERATION
 % =========================================================================
 % --- Input Signals ---
-% 1. User Music: The track you want to protect (DMC5 - Bury the Light)
-disp('Loading User Music...');
-[my_music_raw, fs] = audioread("Bury the Light - Vergil's battle theme from Devil May Cry 5 Special Edition.mp3");
+% 1. The Comms / User Audio (What we want to protect)
+disp('Loading User Audio...');
+[music_raw, fs] = audioread("Bury the Light - Vergil's battle theme from Devil May Cry 5 Special Edition.mp3");
 
-% Extract 20 seconds of the drop, force mono, and transpose to row vector
-tstart = 60;
-tend = 120;
-istart = tstart * fs;
-iend = tend * fs;
-my_music = (my_music_raw(istart:iend, 1)' + my_music_raw(istart:iend, 2)') / 2; 
-N = length(my_music);
+tstart = 60; tend = 120;
+istart = tstart * fs; iend = tend * fs;
+c_music = (music_raw(istart:iend, 1)' + music_raw(istart:iend, 2)') / 2; % Force Mono, row vector
+N = length(c_music);
 t = (0:N-1) / fs;      
 
 % 2. The Background Noise (Diffuse wind/AC rumble)
 w_bg = 0.1 * randn(1, N); 
 
-% 3. The Offending Music (Pedestrian playing BMTH)
-disp('Loading External Music...');
-[other_music_raw, ~] = audioread("Bring Me The Horizon - Can You Feel My Heart.mp3");
-other_music = sqrt(1/2) * (other_music_raw(1:N, 1)' + other_music_raw(1:N, 2)') / 2; 
+% 3. The External Dynamic Noise (Pedestrian playing BMTH)
+disp('Loading External Noise...');
+[ext_music_raw, ~] = audioread("Bring Me The Horizon - Can You Feel My Heart.mp3");
+ext_music = sqrt(1/2) * (ext_music_raw(1:N, 1)' + ext_music_raw(1:N, 2)') / 2; 
 
-% Simulate the pedestrian walking by with a Gaussian volume envelope (Bell Curve)
-midpoint = max(t) / 2;  % They pass closest to you at exactly halfway
-spread = 15;             % Width of the bell curve (controls how fast they walk by)
+% Simulate the pedestrian walking by with a Gaussian volume envelope
+midpoint = max(t) / 2;  
+spread = 15;             
 walking_envelope = exp(-((t - midpoint).^2) / (spread^2));
+ext_music = ext_music .* walking_envelope;
 
-% Apply the envelope to their music so it fades in and out
-other_music = other_music .* walking_envelope;
-
-% What the microphone actually hears (Background wind + Pedestrian music)
-w_true = w_bg + other_music;
+% Total external noise hitting the outside of the headset
+x_ext_total = w_bg + ext_music;
 
 % --- DSP Algorithm Settings ---
 mu_base = 0.1;            % Base learning rate for Normalized LMS
 delta   = 1e-3;           % Regularization to prevent division by zero
 gamma   = 0.9999;         % Leakage factor (prevents weight drift)
-L_c     = 31;             % Adaptive Filter Length
-L_s_est = length(s_est);  % Estimated Speaker output filter length
-c       = zeros(1, L_c);  % Initialize Adaptive Filter to zero
+L_w     = 103;             % Adaptive Filter Length (Number of FIR taps)
+L_s_est = length(s_est);  % Length of the Secondary Path estimate
+w       = zeros(N, L_w);  % Initialize Adaptive Filter weights to zero
 
 %% ========================================================================
-%  3. REAL-TIME BUFFERS (Memory Allocation)
+%  3. REAL-TIME TAPPED-DELAY LINE BUFFERS
 % =========================================================================
-% Physical World Buffers (What the air remembers)
-w_bg_buf        = zeros(1, length(h1));  
-other_music_buf = zeros(1, length(h1));   
-x_phys_buf      = zeros(1, length(s));   
+% Physical World Buffers (Acoustic propagation states)
+buf_x_ext = zeros(1, length(p1)); % Physical air carrying external noise
+buf_y_spk = zeros(1, length(s1));  % Physical air carrying speaker output
 
-% DSP Internal Buffers (What the chip remembers)
-music_buf   = zeros(1, L_s_est);             
-x_prime_buf = zeros(1, L_c);                 
-w_est_buf   = zeros(1, max(L_c, L_s_est));   
+% DSP Internal Buffers (Memory registers on the SoC)
+buf_x     = zeros(1, L_w);        % State vector for external mic input
+buf_x_p   = zeros(1, L_w);        % State vector for filtered reference
+buf_c     = zeros(1, L_s_est);    % State vector for known comms/music
 
 % Output Logging 
-x_out                   = zeros(1, N);
-error_mic               = zeros(1, N);
+true_error              = zeros(1, N);
 noise_at_ear            = zeros(1, N);
 what_user_hears         = zeros(1, N);
-what_user_hears_anc_off = zeros(1, N); % The A/B Baseline
+what_user_hears_anc_off = zeros(1, N); 
+
+tic
 
 %% ========================================================================
 %  4. THE MAIN DSP LOOP (Sample-by-Sample Processing)
 % =========================================================================
-disp('Running ANC Time-Domain Simulation...');
+disp('Running Dual-Mic ANC Time-Domain Simulation...');
 for n = 1:N
     
-    % --- A. PHYSICAL WORLD (Outside the Headphone) ---
-    h_ambient    = h1; 
-    h_pedestrian = h_generator(h1, h2, N, n); % Path shifts as person walks past
+    % Vary the S(z) to be different from factory
+    s = ((N-n)*s1 + n*s2)/N;
     
-    % Shift the physical air buffers
-    w_bg_buf        = [w_bg(n), w_bg_buf(1:end-1)]; 
-    other_music_buf = [other_music(n), other_music_buf(1:end-1)]; 
+    % --- A. PHYSICAL WORLD (Outside the Headset) ---
+    % 1. Dynamic acoustic path as the pedestrian walks past
+    p_current = p_generator(p1, p2, N, n); 
     
-    % The Mic hears the combined external noise + speaker leakage
-    mic_raw = w_true(n) + dot(g, x_phys_buf(1:length(g))); 
+    % Shift the physical external air buffer
+    buf_x_ext = [x_ext_total(n), buf_x_ext(1:end-1)]; 
+    
+    % The external microphone simply captures the raw environment
+    % (Feedback loop from the speaker is physically negligible in closed-back designs)
+    x_mic = x_ext_total(n); 
     
     % --- B. DSP CHIP (Anti-Noise Generation) ---
-    % 1. Feedback Neutralization
-    estimated_leakage = dot(g_est, x_phys_buf(1:length(g_est)));
-    w_est = mic_raw - estimated_leakage;
+    % 2. Shift DSP input buffers
+    buf_x = [x_mic, buf_x(1:end-1)];
+    buf_c = [c_music(n), buf_c(1:end-1)]; 
     
-    % Update shared reference buffer and music buffer
-    w_est_buf = [w_est, w_est_buf(1:end-1)];
-    music_buf = [my_music(n), music_buf(1:end-1)]; 
+    % 3. Adaptive Filter: Generate raw anti-noise (Dot Product)
+    y_anti = dot(w(n, :), buf_x); 
     
-    % 2. Adaptive Filter: Generate raw anti-noise
-    anti_noise = dot(c, w_est_buf(1:L_c)); 
+    % 4. Hardware DAC Mix: Add user's comms/music to the anti-noise
+    y_spk = y_anti + c_music(n); 
     
-    % 3. Final Output: Mix anti-noise with user's music
-    x_out(n) = anti_noise + my_music(n); 
-    x_phys_buf = [x_out(n), x_phys_buf(1:end-1)];
+    % --- C. PHYSICAL WORLD (Inside the Earcup) ---
+    % Shift the physical speaker air buffer
+    buf_y_spk = [y_spk, buf_y_spk(1:end-1)];
     
-    % 4. Filtered-X setup for FxLMS
-    x_prime = dot(s_est, w_est_buf(1:L_s_est));
-    x_prime_buf = [x_prime, x_prime_buf(1:end-1)];
+    % 5. Acoustic Superposition at the Error Mic
+    % The internal mic physically measures the leaked noise PLUS the speaker output
+    noise_leak       = dot(p_current, buf_x_ext);
+    speaker_acoustic = dot(s, buf_y_spk); 
+    e_mic            = noise_leak + speaker_acoustic; 
     
-    % --- C. PHYSICAL WORLD (Inside the Ear) ---
-    % Eardrum receives ambient wind and pedestrian music through different paths
-    noise_at_ear(n) = dot(h_ambient, w_bg_buf) + dot(h_pedestrian, other_music_buf);
+    % Assuming the eardrum is in the Zone of Quiet, this is what the user hears
+    what_user_hears(n) = e_mic; 
     
-    % Reality 1: ANC is ON (Speaker plays anti-noise + DMC5)
-    speaker_at_ear = dot(s, x_phys_buf); 
-    what_user_hears(n) = noise_at_ear(n) + speaker_at_ear; 
-    
-    % Reality 2: ANC is OFF (Speaker ONLY plays DMC5)
-    what_user_hears_anc_off(n) = noise_at_ear(n) + dot(s, music_buf);
+    % Baseline calculation: What if the speaker only played the music?
+    what_user_hears_anc_off(n) = noise_leak + dot(s, buf_c);
     
     % --- D. DSP CHIP (FxLMS Adaptation) ---
-    % 5. Music Compensation: Algorithm ignores user's music
-    music_at_ear_est = dot(s_est, music_buf);
-    error_mic(n)     = what_user_hears(n) - music_at_ear_est; 
+    % 6. Filtered-X Reference Generation
+    % Filter the external mic input through the secondary path estimate
+    x_prime = dot(s_est, buf_x(1:L_s_est));
+    buf_x_p = [x_prime, buf_x_p(1:end-1)];
     
-    % 6. FxNLMS Update (Normalized & Leaky)
-    mu = mu_base / (delta + dot(x_prime_buf, x_prime_buf));
-    c = gamma * c - mu * error_mic(n) * x_prime_buf;
+    % 7. True Error Extraction (Music Subtraction)
+    % The algorithm must not attack the comms. Subtract the known, filtered comms audio.
+    music_acoustic_est = dot(s_est, buf_c);
+    e_prime            = e_mic - music_acoustic_est; 
     
+    % 8. FxNLMS Weight Update (Normalized & Leaky)
+    mu = mu_base / (delta + dot(buf_x_p, buf_x_p));
+    if (n < N)
+        w(n+1, :) = gamma * w(n, :) - mu * e_prime * buf_x_p;
+    end
+    
+    % Save metrics for plotting
+    true_error(n)   = e_prime;
+    noise_at_ear(n) = noise_leak;
 end
+
+toc
 
 %% ========================================================================
 %  5. TIME DOMAIN PLOTS
 % =========================================================================
 figure('Name', 'Time Domain Analysis');
 subplot(3,1,1);
-plot(t, w_true, 'r');
+plot(t, x_ext_total, 'r');
 title('1. External Sound (Background + BMTH Swell)');
 ylabel('Amplitude');
 
 subplot(3,1,2);
-plot(t, my_music, 'g');
-title('2. Your Music (DMC5)');
+plot(t, c_music, 'g');
+title('2. Your Comms / Music (DMC5)');
 ylabel('Amplitude');
 
 subplot(3,1,3);
@@ -169,14 +187,12 @@ xlabel('Time (s)'); ylabel('Amplitude');
 % ========================================================================
 disp('Normalizing and exporting audio files...');
 
-% Normalize both signals to perfectly span [-1, 1] to prevent clipping
 norm_factor_off = max(abs(what_user_hears_anc_off));
 norm_factor_on  = max(abs(what_user_hears));
 
 audio_out_off = what_user_hears_anc_off / norm_factor_off;
 audio_out_on  = what_user_hears / norm_factor_on;
 
-% Write to .wav files
 audiowrite('1_Eardrum_ANC_OFF.wav', audio_out_off, fs);
 audiowrite('2_Eardrum_ANC_ON.wav', audio_out_on, fs);
 
@@ -187,22 +203,17 @@ disp('Export Complete! Check your MATLAB folder for the .wav files.');
 % =========================================================================
 disp('Calculating Performance Metrics...');
 
-% We want a smooth power envelope, so we use a moving average over a small window
-% 0.1 seconds (100ms) is standard for tracking perceived audio power
 window = round(0.1 * fs); 
 
-% Music power
+% Actual music power baseline
 power_actual_music = movmean((what_user_hears_anc_off - noise_at_ear).^2, window);
 
-% ANC OFF Residual Power (MSE)
-% As you deduced, this is exactly the raw noise_at_ear squared!
+% ANC OFF Residual Power (Raw acoustic leak)
 power_anc_off = movmean(noise_at_ear.^2, window);
 
-% ANC ON Residual Power (MSE)
-% As you deduced, this is exactly our error_mic squared!
-power_anc_on = movmean(error_mic.^2, window);
+% ANC ON Residual Power (The true error the algorithm was fighting)
+power_anc_on = movmean(true_error.^2, window);
 
-% Convert to Decibels for plotting (Use 10*log10 for power/squared signals)
 dB_actual_music = 10 * log10(power_actual_music + eps);
 dB_anc_off      = 10 * log10(power_anc_off + eps);
 dB_anc_on       = 10 * log10(power_anc_on + eps);
@@ -215,18 +226,24 @@ plot(t, dB_anc_on, 'b', 'LineWidth', 1.5);
 title('Residual Noise Power at Eardrum (Moving Average MSE)');
 xlabel('Time (s)');
 ylabel('Noise Power (dB)');
-legend('Actual Music', 'Residual at ANC OFF (Passive Only)', 'Residual at ANC ON (FxNLMS)');
+legend('Target Audio (Comms)', 'Residual at ANC OFF (Passive Only)', 'Residual at ANC ON (FxNLMS)');
 grid on;
 
-% Calculate a single number for total cancellation
-mean_cancellation_dB = mean(dB_anc_off - dB_anc_on);
-disp(['Average Noise Reduction: ', num2str(mean_cancellation_dB), ' dB']);
+% Filter weight evolution
+figure('Name', 'Adaptive Filter Weights');
+hold on;
+for i = 1:L_w
+    plot(t, w(:, i));
+end
+title('FIR Filter Coefficients Over Time');
+xlabel('Time (s)'); ylabel('Weight Magnitude');
 
 %% ========================================================================
 %  HELPER FUNCTIONS
 % =========================================================================
-function h = h_generator(h1, h2, N, n)
-    % Smooth linear sweep from h1 to h2 over the entire simulation
+function p = p_generator(p1, p2, N, n)
+    % Smooth linear sweep from p1 to p2 over the entire simulation
+    % Simulates the changing spatial acoustic path of a moving source
     progress = n / N;
-    h = (1 - progress) * h1 + progress * h2;
+    p = (1 - progress) * p1 + progress * p2;
 end
