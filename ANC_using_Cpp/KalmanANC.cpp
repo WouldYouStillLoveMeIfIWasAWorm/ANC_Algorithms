@@ -55,13 +55,13 @@ int main() {
     // ========================================================================
     //  1. HARDWARE CONFIGURATION & FILTER SIZES
     // ========================================================================
-    const int fs = 48000;              // Audio Sampling Rate (Hz)
+    const int fs = 24000;              // Audio Sampling Rate (Hz)
     const float duration_sec = 10.0f;  // Simulation duration
     const int N = static_cast<int>(fs * duration_sec);
 
-    constexpr int L_w = 64;  // Adaptive Filter Length (Power of 2)
-    constexpr int L_p = 32;  // Primary Path Length (Power of 2)
-    constexpr int L_s = 32;  // Secondary Path Length (Power of 2)
+    constexpr int L_w = 32;  // Adaptive Filter Length (Power of 2)
+    constexpr int L_p = 16;  // Primary Path Length (Power of 2)
+    constexpr int L_s = 16;  // Secondary Path Length (Power of 2)
 
     const float pi = std::numbers::pi_v<float>;
 

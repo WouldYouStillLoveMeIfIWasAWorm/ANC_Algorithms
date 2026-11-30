@@ -4,3 +4,8 @@ _tmp_*/
 *.o
 *.out
 anc_bench
+*.mp3
+*.wav
+*.asv
+Eigen/
+*.csv
