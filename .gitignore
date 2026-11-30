@@ -1,0 +1,6 @@
+LearningStuff/
+_tmp_*/
+.DS_Store
+*.o
+*.out
+anc_bench
