@@ -3,35 +3,40 @@ clear variables;
 close all;
 
 %% ========================================================================
-%  1. THE PHYSICAL PLANT & ACOUSTIC PATHS (EXTENDED FIR)
+%  1. THE PHYSICAL PLANT & ACOUSTIC PATHS (IIR/FIR MODELS)
 % =========================================================================
-% Primary Path P(z): Extended to 80 taps. 
-% Features a longer delay (sound traveling through air + headphone shell) and a reverberant tail.
-delay_p1 = 10;
-L_p = 71;
+% Primary Path P(z): Transfer function of external noise through the headset
+delay_p1 = 26;
+L_p = 141;
 p1 = zeros(1, L_p);
-p1(delay_p1:end) = 0.5 * exp(-0.1 * (0:(L_p-delay_p1))) .* sin(0.3 * pi * (0:(L_p-delay_p1)));
-p1 = filter([0.2 0.5 0.2], 1, p1); % Smooth high frequencies to avoid nulls
+p1(delay_p1:end) = 0.2 * exp(-0.1 * (0:(L_p-delay_p1))) .* sin(0.3 * pi * (0:(L_p-delay_p1)));
+p1 = filter([0.2 0.5 0.2], 1, p1); % Low-pass smoothing
 
-delay_p2 = 18; % Source moved to a different angle/distance
+delay_p2 = 35; % Source moved spatial location
 p2 = zeros(1, L_p);
-p2(delay_p2:end) = 0.4 * exp(-0.08 * (0:(L_p-delay_p2))) .* sin(0.25 * pi * (0:(L_p-delay_p2)));
+p2(delay_p2:end) = 0.1 * exp(-0.08 * (0:(L_p-delay_p2))) .* sin(0.25 * pi * (0:(L_p-delay_p2)));
 p2 = filter([0.2 0.5 0.2], 1, p2);
 
-% Secondary Path S(z): Extended to L_s taps.
-% Features a shorter delay (speaker is very close to the mic) and a strong initial peak.
-delay_s = 3;
-L_s = 35;
+% Secondary Path S(z): Transfer function from speaker to error mic
+delay_s = 11;
+L_s = 61;
 s1 = zeros(1, L_s);
-s1(delay_s:end) = 0.8 * exp(-0.15 * (0:(L_s-delay_s))); % Strong direct path
-s1(delay_s+10:end) = s1(delay_s+10:end) - 0.2 * exp(-0.2 * (0:(L_s-delay_s-10))); % Cup reflection
-s1 = filter([0.5 0.5], 1, s1); % Smooth to prevent deep frequency nulls
+s1(delay_s:end) = 0.15 * exp(-0.15 * (0:(L_s-delay_s))); 
+s1(delay_s+10:end) = s1(delay_s+10:end) - 0.05 * exp(-0.2 * (0:(L_s-delay_s-10))); 
+s1 = filter([0.5 0.5], 1, s1); 
 
-% S2 simulates the headset shifting, compressing the ear pad, altering the reflections
-s2 = s1; 
-
-% Factory Estimate
+% DSP Factory Estimate (Currently static, will be updated via OSPE later)
 s_est = s1;
+
+figure; 
+freqz(s1);
+title('s1');
+figure;
+freqz(p1);
+title('p1');
+figure;
+freqz(p2);
+title('p2');
 
 %% ========================================================================
 %  2. SIMULATION SETUP & AUDIO GENERATION
@@ -41,11 +46,12 @@ s_est = s1;
 disp('Loading User Audio...');
 [music_raw, fs] = audioread("Bury the Light - Vergil's battle theme from Devil May Cry 5 Special Edition.mp3");
 
-tstart = 60; tend = 120;
-istart = tstart * fs; iend = tend * fs;
+tstart = 20; tend = 60;
+istart = tstart * fs + 1; 
+iend = tend * fs;
 c_music = (music_raw(istart:iend, 1)' + music_raw(istart:iend, 2)') / 2; % Force Mono, row vector
 N = length(c_music);
-t = (0:N-1) / fs;      
+t = (istart:iend) / fs;     
 
 % 2. The Background Noise (Diffuse wind/AC rumble)
 w_bg = 0.1 * randn(1, N); 
@@ -56,19 +62,19 @@ disp('Loading External Noise...');
 ext_music = sqrt(1/2) * (ext_music_raw(1:N, 1)' + ext_music_raw(1:N, 2)') / 2; 
 
 % Simulate the pedestrian walking by with a Gaussian volume envelope
-midpoint = max(t) / 2;  
-spread = 15;             
+midpoint = (tend-tstart)/2;  
+spread = midpoint/2;             
 walking_envelope = exp(-((t - midpoint).^2) / (spread^2));
 ext_music = ext_music .* walking_envelope;
 
 % Total external noise hitting the outside of the headset
-x_ext_total = w_bg + ext_music;
+x_ext = w_bg + ext_music;
 
 % --- DSP Algorithm Settings ---
-mu_base = 0.1;            % Base learning rate for Normalized LMS
+mu_base = 0.05;           % Base learning rate for Normalized LMS
 delta   = 1e-3;           % Regularization to prevent division by zero
 gamma   = 0.9999;         % Leakage factor (prevents weight drift)
-L_w     = 103;             % Adaptive Filter Length (Number of FIR taps)
+L_w     = 211;            % Adaptive Filter Length (Number of FIR taps)
 L_s_est = length(s_est);  % Length of the Secondary Path estimate
 w       = zeros(N, L_w);  % Initialize Adaptive Filter weights to zero
 
@@ -99,18 +105,18 @@ disp('Running Dual-Mic ANC Time-Domain Simulation...');
 for n = 1:N
     
     % Vary the S(z) to be different from factory
-    s = ((N-n)*s1 + n*s2)/N;
+    s = s1;
     
     % --- A. PHYSICAL WORLD (Outside the Headset) ---
     % 1. Dynamic acoustic path as the pedestrian walks past
     p_current = p_generator(p1, p2, N, n); 
     
     % Shift the physical external air buffer
-    buf_x_ext = [x_ext_total(n), buf_x_ext(1:end-1)]; 
+    buf_x_ext = [x_ext(n), buf_x_ext(1:end-1)]; 
     
     % The external microphone simply captures the raw environment
     % (Feedback loop from the speaker is physically negligible in closed-back designs)
-    x_mic = x_ext_total(n); 
+    x_mic = x_ext(n); 
     
     % --- B. DSP CHIP (Anti-Noise Generation) ---
     % 2. Shift DSP input buffers
@@ -168,7 +174,7 @@ toc
 % =========================================================================
 figure('Name', 'Time Domain Analysis');
 subplot(3,1,1);
-plot(t, x_ext_total, 'r');
+plot(t, x_ext, 'r');
 title('1. External Sound (Background + BMTH Swell)');
 ylabel('Amplitude');
 
