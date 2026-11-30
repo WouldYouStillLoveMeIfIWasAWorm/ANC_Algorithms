@@ -5,9 +5,6 @@ eigen/
 filter_test
 *.out
 
-# Ignore compiled executables (Windows)
-*.exe
-
 # Ignore VS Code workspace settings (optional, but good practice)
 .vscode/
 

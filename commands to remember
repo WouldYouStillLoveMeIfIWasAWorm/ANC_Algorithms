@@ -1,0 +1,1 @@
+g++ -O3 -mcpu=apple-m3 -std=c++20 -I. KalmanANC.cpp -o KalmanANC && ./KalmanANC
